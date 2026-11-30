@@ -275,6 +275,9 @@ class MyStrategy(Strategy):
         qos = QOS[service_id]
         requests = failures = duration = 0
         snapshots = {s.get("instanceId"): s for s in service["snapshot"] if s.get("instanceId")}
+        # If no instance is ACTIVE, the service is down: an UNREACHABLE instance counts as dead right away
+        # instead of after UNREACHABLE_CYCLES (every cycle of waiting is a cycle without ordering)
+        service_down = not any(s.get("status") == "ACTIVE" and not is_unreachable(s) for s in snapshots.values())
 
         for instance_id in st.known:
             snap = snapshots.get(instance_id)
@@ -294,7 +297,8 @@ class MyStrategy(Strategy):
 
             status = snap.get("status")
             self.unreachable[instance_id] = self.unreachable.get(instance_id, 0) + 1 if is_unreachable(snap) else 0
-            if is_dead_status(snap) or self.unreachable[instance_id] >= UNREACHABLE_CYCLES:
+            if (is_dead_status(snap) or self.unreachable[instance_id] >= UNREACHABLE_CYCLES
+                    or (service_down and self.unreachable[instance_id] > 0)):
                 st.instances[instance_id] = "dead"
                 continue
             if status == "BOOTING" or snap.get("booting"):
