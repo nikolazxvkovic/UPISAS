@@ -204,8 +204,6 @@ class ServiceState:
         self.known = set()              # instance ids seen in the architecture
         self.pending = []               # [t_request, number, ids_before, kind]
         self.retiring = {}              # instance id -> time it was marked bad (removed once replaced)
-        self.replacements = set()       # instances started as replacements
-        self.no_replace = False         # replacing did not help: the problem is service-wide
         self.adds = 0
         self.last_scaling = -1e9
         self.warn_since = None          # t_cross
@@ -230,6 +228,8 @@ class MyStrategy(Strategy):
         self.unreachable = {}           # instance id -> consecutive UNREACHABLE snapshots
         self.boot_started = {}          # instance id -> first time seen BOOTING
         self.instance_rt = {}           # instance id -> last window response time
+        self.served = set()             # instances that had a window with requests and good QoS
+        self.removed = set()            # dead instances we already removed: ignored while they are still listed
         self.last_time = None
         self.start = time.monotonic()
         self.services = {}
@@ -248,10 +248,11 @@ class MyStrategy(Strategy):
                 if st.known:
                     print(f"[Analyse]\t{service_id}: left the architecture, all instances lost")
                     st.known = set()
-                    st.unhealthy = True
+                st.unhealthy = st.target is not None  # being repaired until it is back
+                st.pending = [p for p in st.pending if now - p[0] <= PENDING_TIMEOUT_S]
                 continue
             st.implementation = service["currentImplementationId"]
-            listed = set(service.get("instances") or [])
+            listed = set(service.get("instances") or []) - self.removed
             lost = st.known - listed - set(st.retiring)
             if lost:
                 print(f"[Analyse]\t{service_id}: instance(s) disappeared: {sorted(lost)}")
@@ -297,8 +298,10 @@ class MyStrategy(Strategy):
 
             status = snap.get("status")
             self.unreachable[instance_id] = self.unreachable.get(instance_id, 0) + 1 if is_unreachable(snap) else 0
-            if (is_dead_status(snap) or self.unreachable[instance_id] >= UNREACHABLE_CYCLES
-                    or (service_down and self.unreachable[instance_id] > 0)):
+            # An instance we are still waiting for can be UNREACHABLE while it starts: that does not make it dead
+            starting = any(instance_id not in before for _, _, before, _ in st.pending)
+            if is_dead_status(snap) or (not starting and (self.unreachable[instance_id] >= UNREACHABLE_CYCLES
+                    or (service_down and self.unreachable[instance_id] > 0))):
                 st.instances[instance_id] = "dead"
                 continue
             if status == "BOOTING" or snap.get("booting"):
@@ -319,6 +322,8 @@ class MyStrategy(Strategy):
                     self.instance_rt[instance_id] = rt
                 bad_window = availability < qos["A"] or (rt is not None and rt > qos["R"])
                 self.violations[instance_id] = self.violations.get(instance_id, 0) + 1 if bad_window else 0
+                if not bad_window:
+                    self.served.add(instance_id)
             bad = self.violations.get(instance_id, 0) >= PERSISTENCE
             st.instances[instance_id] = "retiring" if instance_id in st.retiring else ("bad" if bad else "healthy")
 
@@ -348,20 +353,13 @@ class MyStrategy(Strategy):
             if len(new_active) >= number:
                 if kind == "scale-out":
                     self.tau.observe(now - t_request)
-                if kind == "replace":
-                    # Remember the replacements, to detect a service-wide fault later
-                    st.replacements.update(new_active)
                 st.pending.remove(entry)
+                for other in st.pending:  # these instances are taken: they do not count for the other adds
+                    other[2].update(sorted(new_active)[:number])
                 print(f"[Analyse]\t{service_id}: new instance(s) ACTIVE after {now - t_request:.0f} s "
                       f"(tau = {self.tau.tau:.0f} s)")
             elif now - t_request > PENDING_TIMEOUT_S:
                 st.pending.remove(entry)
-
-        # A replacement that is itself bad means the fault is service-wide: stop replacing
-        if any(st.instances.get(i) == "bad" for i in st.replacements):
-            if not st.no_replace:
-                print(f"[Analyse]\t{service_id}: replacement instance is bad too, the problem is service-wide")
-            st.no_replace = True
 
         st.unhealthy = st.unhealthy or bool(st.pending or st.retiring) or any(
             c in ("dead", "bad") for c in st.instances.values())
@@ -413,6 +411,7 @@ class MyStrategy(Strategy):
             if classification == "dead":
                 print(f"[Plan]\t\t{service_id}: remove dead instance {instance_id}")
                 ops.append(self._remove(instance_id))
+                self.removed.add(instance_id)
                 st.known.discard(instance_id)
         if st.target is None:
             return ops
@@ -430,17 +429,18 @@ class MyStrategy(Strategy):
         if not st.instances and st.known:
             present = len(st.known - set(st.retiring))  # no snapshot this cycle: trust the architecture
         seen = set(st.instances) | st.known
-        unseen = sum(max(0, number - len(seen - before)) for _, number, before, _ in st.pending)
+        requested = sum(number for _, number, _, _ in st.pending)
+        unseen = max(0, requested - len(seen - st.pending[0][2])) if st.pending else 0
         return present + unseen
 
     # Rule 2 -------------------------------------------------------------------------------------------------
     def _reactive(self, service_id, st, now):
         ops = []
-        # Remove retiring instances once their replacements are ACTIVE
-        healthy = [i for i, c in st.instances.items() if c in ("healthy", "bad")]
+        # Remove retiring instances once their replacements serve requests
+        healthy = [i for i, c in st.instances.items() if c == "healthy" and i in self.served]
         for instance_id in list(st.retiring):
-            if len(healthy) >= (st.target or 1) and not st.pending:
-                print(f"[Plan]\t\t{service_id}: replacement ACTIVE, removing {instance_id}")
+            if len(healthy) + len(st.retiring) > (st.target or 1):
+                print(f"[Plan]\t\t{service_id}: replacement serves requests, removing {instance_id}")
                 ops.append(self._remove(instance_id))
                 del st.retiring[instance_id]
                 st.known.discard(instance_id)
@@ -452,10 +452,8 @@ class MyStrategy(Strategy):
         if self._dependency_unhealthy(service_id):
             return []  # RAMSES: wait until the services this one depends on are repaired
         bad = [i for i, c in st.instances.items() if c == "bad"]
-        if not bad or st.pending:
+        if not bad:
             return []
-        if st.no_replace:
-            return []  # replacing did not help; extra instances would only cost
         budget = MAX_ADDS_PER_SERVICE - st.adds
         bad = bad[:max(0, budget)]
         if not bad:
@@ -527,7 +525,7 @@ class MyStrategy(Strategy):
 
     # Operations ---------------------------------------------------------------------------------------------
     def _add(self, st, number, now, kind):
-        st.pending.append([now, number, set(st.known), kind])
+        st.pending.append([now, number, st.known | set(st.instances), kind])
         st.adds += number
         if kind != "forced":
             st.last_scaling = now
