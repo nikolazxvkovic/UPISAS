@@ -51,7 +51,7 @@ R_SMOOTHING = 3              # cycles averaged into R (15 s)
 TREND_WINDOW_S = 30          # window for the slopes r and lambda'
 MARGIN_FRACTION = 50 / 800   # m = max(2 sigma_R, this * T_max); 50 ms for T_max = 800 ms
 PERSISTENCE_DP_S = 10        # d_p
-TWARN_MIN_FRACTION = 0.6     # T_warn >= 0.6 T_max
+TWARN_MIN_FRACTION = 0.45     # T_warn >= 0.45 T_max
 TAU_INIT, TAU_MIN, TAU_MAX = 20.0, 10.0, 60.0
 EMA_NEW = 0.3                # x <- 0.3 x_new + 0.7 x, for tau and lambda_cap
 K_MAX = 3                    # instances added per early scale-out
