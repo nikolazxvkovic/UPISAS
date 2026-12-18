@@ -56,7 +56,7 @@ TAU_INIT, TAU_MIN, TAU_MAX = 20.0, 10.0, 60.0
 EMA_NEW = 0.3                # x <- 0.3 x_new + 0.7 x, for tau and lambda_cap
 K_MAX = 3                    # instances added per early scale-out
 N_MAX = 4                    # instances per service (resource budget)
-MAX_ADDS_PER_SERVICE = 6     # safety cap on all adds of one service in a run
+MAX_INSTANCES = 6            # instances of one service at a time, starting and retiring ones included
 
 SCALE_IN_FRACTION = 0.7      # R < 0.7 T_warn ...
 SCALE_IN_QUIET_S = 60        # ... for 60 s
@@ -204,7 +204,6 @@ class ServiceState:
         self.known = set()              # instance ids seen in the architecture
         self.pending = []               # [t_request, number, ids_before, kind]
         self.retiring = {}              # instance id -> time it was marked bad (removed once replaced)
-        self.adds = 0
         self.last_scaling = -1e9
         self.warn_since = None          # t_cross
         self.quiet_since = None         # since when R < 0.7 T_warn
@@ -415,9 +414,8 @@ class MyStrategy(Strategy):
                 st.known.discard(instance_id)
         if st.target is None:
             return ops
-        missing = st.target - self._alive(st)
-        if missing > 0 and st.adds < MAX_ADDS_PER_SERVICE:
-            missing = min(missing, MAX_ADDS_PER_SERVICE - st.adds)
+        missing = min(st.target - self._alive(st), self._room(st))
+        if missing > 0:
             print(f"[Plan]\t\t{service_id}: {missing} instance(s) missing, adding (forced)")
             ops.append(self._add(st, missing, now, "forced"))
         return ops
@@ -432,6 +430,10 @@ class MyStrategy(Strategy):
         requested = sum(number for _, number, _, _ in st.pending)
         unseen = max(0, requested - len(seen - st.pending[0][2])) if st.pending else 0
         return present + unseen
+
+    def _room(self, st):
+        """How many instances can still be added before the service has MAX_INSTANCES at a time."""
+        return max(0, MAX_INSTANCES - self._alive(st) - len(st.retiring))
 
     # Rule 2 -------------------------------------------------------------------------------------------------
     def _reactive(self, service_id, st, now):
@@ -454,8 +456,7 @@ class MyStrategy(Strategy):
         bad = [i for i, c in st.instances.items() if c == "bad"]
         if not bad:
             return []
-        budget = MAX_ADDS_PER_SERVICE - st.adds
-        bad = bad[:max(0, budget)]
+        bad = bad[:self._room(st)]
         if not bad:
             return []
         for instance_id in bad:
@@ -472,11 +473,11 @@ class MyStrategy(Strategy):
         R = st.rt.R
         n = self._alive(st)
         if (R is None or st.pending or st.retiring or st.warn_since is None or st.rt.trend <= 0
-                or now - st.warn_since < PERSISTENCE_DP_S or n >= N_MAX or st.adds >= MAX_ADDS_PER_SERVICE
+                or now - st.warn_since < PERSISTENCE_DP_S or n >= N_MAX
                 or self._dependency_unhealthy(service_id)):
             return []
         k = st.capacity.instances_needed(st.rt.load, st.rt.load_trend, self.tau.tau, n)
-        k = min(k, MAX_ADDS_PER_SERVICE - st.adds)
+        k = min(k, self._room(st))
         if k <= 0:
             return []
         print(f"[Plan]\t\t{service_id}: early scale-out, R={R:.0f} ms >= T_warn={st.t_warn:.0f} ms for "
@@ -526,7 +527,6 @@ class MyStrategy(Strategy):
     # Operations ---------------------------------------------------------------------------------------------
     def _add(self, st, number, now, kind):
         st.pending.append([now, number, st.known | set(st.instances), kind])
-        st.adds += number
         if kind != "forced":
             st.last_scaling = now
         return {"operation": "addInstances",
