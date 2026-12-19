@@ -6,12 +6,11 @@ Every 5 s, for every service, the first rule that holds is applied (Fig. 4 / Alg
      too long, or one that vanished from the architecture is removed, and the service is brought back to its target
      number of instances right away.
   2) Reactive rule (RAMSES).  An instance that violates the availability or response-time requirement in
-     PERSISTENCE consecutive windows is *replaced*: a fresh instance is started and, once it is ACTIVE, the bad one is
-     removed. The faults in the scenarios are injected into running instances, so a fresh instance is healthy; this
-     restores QoS like the naive "add an instance" reaction, but without keeping the bad instance (fewer instances,
-     and no share of the traffic keeps going to it).
+     PERSISTENCE consecutive windows is *replaced*: a fresh instance is started and, once it serves requests, the bad
+     one is removed if it is still bad. If it is good again now that it shares the traffic, it was overloaded rather
+     than faulty: it is kept and the target grows by one, so the replacement adds capacity instead of swapping it.
   3) Early scale-out (new).  If the service response time R is rising (trend r > 0) and has stayed above
-         T_warn = T_max - r (tau + d_p) - m      (clipped to [0.6 T_max, T_max - m])
+         T_warn = T_max - r (tau + d_p) - m      (clipped to [0.45 T_max, T_max - m])
      for d_p seconds, k instances are added (Eq. 2), so the capacity is there before R reaches T_max.
   4) Scale-in (new).  An instance above the target is removed when the load per instance after removal stays below
      lambda_cap, R < 0.7 T_warn for 60 s, and no scaling action happened in the last 120 s.
@@ -368,7 +367,7 @@ class MyStrategy(Strategy):
               f"load={st.rt.load:.1f}/s instances={dict(sorted(st.instances.items()))}")
 
     def _warning_threshold(self, st, t_max):
-        """Eq. (1): T_warn = T_max - r (tau + d_p) - m, clipped to [0.6 T_max, T_max - m]."""
+        """Eq. (1): T_warn = T_max - r (tau + d_p) - m, clipped to [0.45 T_max, T_max - m]."""
         margin = max(2 * st.rt.noise, MARGIN_FRACTION * t_max)
         margin = min(margin, (1 - TWARN_MIN_FRACTION) * t_max)
         t_warn = t_max - st.rt.trend * (self.tau.tau + PERSISTENCE_DP_S) - margin
@@ -438,11 +437,19 @@ class MyStrategy(Strategy):
     # Rule 2 -------------------------------------------------------------------------------------------------
     def _reactive(self, service_id, st, now):
         ops = []
-        # Remove retiring instances once their replacements serve requests
+        # Once the replacements serve requests, look at the retiring instances again
         healthy = [i for i, c in st.instances.items() if c == "healthy" and i in self.served]
         for instance_id in list(st.retiring):
             if len(healthy) + len(st.retiring) > (st.target or 1):
-                print(f"[Plan]\t\t{service_id}: replacement serves requests, removing {instance_id}")
+                if self.violations.get(instance_id, 0) == 0:
+                    # Good again now that it shares the traffic: it was overloaded, not faulty. Removing it would
+                    # leave as many instances as before, so keep it and count it as extra capacity instead.
+                    print(f"[Plan]\t\t{service_id}: {instance_id} recovered with the replacement, keeping it")
+                    del st.retiring[instance_id]
+                    st.target = (st.target or 1) + 1
+                    st.last_scaling = now
+                    continue
+                print(f"[Plan]\t\t{service_id}: replacement serves requests, still bad, removing {instance_id}")
                 ops.append(self._remove(instance_id))
                 del st.retiring[instance_id]
                 st.known.discard(instance_id)
